@@ -38,6 +38,67 @@ Helm's own docs are blunt: CRDs in `crds/` are installed once and skipped if pre
 
 ---
 
+## Why `helm upgrade` skips every CRD in `crds/`
+
+Helm's documentation states the limits, and they are not configurable:
+
+> CRDs are never reinstalled. If Helm determines that the CRDs in the `crds/` directory are already present (regardless of version), Helm will not attempt to install or upgrade.
+>
+> CRDs are never installed on upgrade or rollback. Helm will only create CRDs on installation operations.
+>
+> CRDs are never deleted.
+
+The same page hands the work back to you: teams that need to upgrade or delete a CRD are told to do it manually, with care ([Helm: some caveats and explanations](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/#some-caveats-and-explanations)). That manual step is the one most upgrade runbooks skip.
+
+The mechanism explains the behavior. Files under `crds/` are applied during install, before `templates/` render, and they are never added to the release manifest. `helm upgrade` compares the new chart against that stored manifest, so the CRD is not in the diff: no apply, no warning, exit code 0. `helm get manifest <release>` confirms it, there is no `kind: CustomResourceDefinition` in the output.
+
+A cluster that has been upgraded through a long chain of chart bumps still runs the CRD from its first install. The controller moves to the new pin and starts expecting the new schema. The failures that follow look like application bugs: admission rejects fields the old schema never allowed, conversion webhooks point at paths the new chart deleted, and the controller refuses to reconcile.
+
+What each delivery path actually does to `crds/` on a bump:
+
+| Path | CRD change reaches the cluster? |
+|---|---|
+| `helm install` | Yes, created when absent |
+| `helm upgrade` | Never for an existing release, even when the CRD is missing |
+| `helm uninstall` | Never |
+| `helm template` | No apply, rendered output only |
+| Argo CD sync | Yes, Argo CD renders with `--include-crds` and applies the CRDs itself |
+
+The Argo CD row is why this bug hides. If your platform team syncs with Argo CD, CRDs do land, and nobody notices that the CI or Terraform path (`helm upgrade`) never did. The reverse is also common: someone sets `helm.skipCrds: true` to keep CRDs out of the app sync, and now nothing applies them at all. Check which path owns the cluster before assuming a green pipeline means the CRD moved.
+
+### Show the CRD delta Helm refuses to apply
+
+Render the CRDs from the pinned chart and diff them against the live object:
+
+```bash
+# What the chart pins (--version takes the chart version, which tracks the app version here)
+helm template external-secrets external-secrets/external-secrets \
+  --version 0.16.2 --include-crds -n external-secrets \
+  | yq 'select(.kind == "CustomResourceDefinition")' > /tmp/chart-crds.yaml
+
+# Fail loudly if this chart ships no crds/
+[[ -s /tmp/chart-crds.yaml ]] || { echo "chart has no crds/"; exit 0; }
+
+# What an apply would change on the cluster, in the same mode GitOps applies it
+kubectl diff --server-side -f /tmp/chart-crds.yaml
+```
+
+Non-empty output is the delta `helm upgrade` will never apply. Empty output means the cluster already matches the pin, so moving the controller needs no separate CRD apply.
+
+Run the same comparison across pins: render `crds/` from `0.15.x` and from `0.16.2` and run `crdify` on the pair (the CI section below automates that). A version the new chart stops serving shows up as a removed entry under `spec.versions`, and `status.storedVersions` on the live CRD decides whether the API server accepts that removal.
+
+### Three ways to apply CRDs on purpose
+
+| Approach | Mechanism | Trade-off |
+|---|---|---|
+| Separate CRD release | `helm template --include-crds` (or a dedicated CRD chart) applied before the controller, own Argo CD Application and sync-wave | Two artifacts to promote, but CRD changes get a reviewable diff and ordering is explicit |
+| CRDs in `templates/` | Move `crds/` files into a chart you own | Helm manages them on every upgrade, and `helm uninstall` then deletes the CRDs and every custom resource, so add `helm.sh/resource-policy: keep` |
+| Argo CD owns `crds/` | Leave `skipCrds` unset, add sync-waves so CRDs land before workloads | Simplest if Argo CD is the only path, broken the moment a pipeline also runs `helm upgrade` |
+
+Whichever path you pick, the order stays the same: apply and verify the CRD, confirm `storedVersions` no longer lists a version you are removing, then move the controller. Rolling back the chart does not roll back a CRD you already applied, because Helm does not touch CRDs on rollback either.
+
+---
+
 ## Why one linter cannot catch Helm CRD bumps (crdify, Pluto, kubeconform)
 
 One tool does not cover the full failure mode. Use three layers that all run the same way locally and on GitHub Actions runners.
@@ -127,7 +188,7 @@ API reference for the stable shape of ExternalSecret lives in versioned docs und
 
 Four failure patterns show up repeatedly with ESO upgrades:
 
-1. **Skipping `0.15.x` → `0.16.x` CRD review.** Argo CD updates the Helm release; CRDs in `crds/` may not upgrade in place (Helm install-once semantics). Even when new CRDs apply, no Deployment diff flagged removal of `v1alpha1` or conversion webhooks. Manifests and `storedVersions` still on alpha break on first reconcile after `v0.16.0`.
+1. **Skipping `0.15.x` → `0.16.x` CRD review.** If the pipeline runs `helm upgrade`, CRDs in `crds/` never apply and the cluster keeps its first-install CRD. Where Argo CD owns the sync they do apply, but nothing in the diff flagged removal of `v1alpha1` or conversion webhooks. Manifests and `storedVersions` still on alpha break on first reconcile after `v0.16.0`.
 2. **Chart bump without manifest migration.** Controller and CRDs move to a world that no longer serves `v1beta1` (`v0.17.0`). Workloads still declare `apiVersion: external-secrets.io/v1beta1`.
 3. **CRD apply with leftover conversion fields.** Server-side apply and GitOps tools do not always clear `spec.conversion` the way a full object replace would. Dry-run then fails with conversion strategy / webhookClientConfig conflicts, as upstream `v0.16.0` troubleshooting describes. Learnk8s' [server-side apply guide](https://learnkube.com/server-side-apply-kubernetes) explains why managedFields ownership matters when patching CRDs.
 4. **Rollback fantasy.** After objects are stored at a newer storage version, downgrading the operator does not magically re-serve the old version for free. Migrate forward on purpose.
@@ -140,7 +201,7 @@ Four failure patterns show up repeatedly with ESO upgrades:
 4. Land on **chart/app `v0.16.2`** (documented dual-serve of `v1beta1` and `v1`).
 5. Rewrite all fixtures and Git manifests to `external-secrets.io/v1` for core kinds.
 6. Confirm Pluto and cluster inventory show no removed apiVersions you still need.
-7. Only then bump to **`v0.17.0+`** and apply CRD changes deliberately (not only as a side effect of `helm upgrade` / Argo CD sync).
+7. Only then bump to **`v0.17.0+`**, and confirm the CRD apply was reviewed rather than an unexamined side effect of the chart bump or sync.
 
 ---
 
@@ -380,7 +441,7 @@ Green does **not** mean: every namespace in every cluster was migrated, conversi
 ### Helm CRD lifecycle
 
 - Expect install-once behavior for `crds/`.
-- Never assume `helm upgrade` mutates CRDs.
+- Never assume `helm upgrade` mutates CRDs: an upgrade of an existing release applies no `crds/`, so a chart that adds a CRD ships it to new clusters only. Diff the rendered `crds/` against live CRDs per cluster before you call a bump done.
 - Prefer a dedicated CRD package or GitOps path with explicit human approval for CRD applies.
 - Deleting a CRD deletes all custom resources of that type. Treat CRD delete as data-loss territory.
 
@@ -435,7 +496,7 @@ Field-level expectations for agents and humans are spelled out in [`SKILL.md`](/
 
 **Changelog reading only.** Humans miss CRDs buried in "chore" PRs. Automation has to compare the actual CRD YAML.
 
-**`helm diff` / template diff only.** Templates rarely include CRDs from `crds/`. You can ship a silent CRD landmine with a boring Deployment diff.
+**`helm diff` / template diff only.** `crds/` files are not in the release manifest, so a chart bump shows a boring Deployment diff while the CRD delta sits outside it. You can ship a silent CRD landmine with a clean-looking release diff.
 
 **Cluster dry-run as the only gate.** Useful, but it needs a cluster, credentials, and already-applied intermediate states. Keep it optional; do not block open-source-friendly CI on it.
 
@@ -448,6 +509,10 @@ Field-level expectations for agents and humans are spelled out in [`SKILL.md`](/
 ### How do I spot breaking CRD changes when a Helm chart version is bumped?
 
 Extract CRDs from the old and new chart versions, run `crdify` on each pair, scan consumer manifests with Pluto, and validate fixtures with kubeconform against the new schemas. Fail the PR if any hard gate fails.
+
+### Why does `helm upgrade` not update CRDs in `crds/`?
+
+Because `crds/` never enters the release manifest, an upgrade of an existing release has nothing to diff. See [Why `helm upgrade` skips every CRD in `crds/`](#why-helm-upgrade-skips-every-crd-in-crds) for the mechanism and the three ways to apply CRDs on purpose.
 
 ### Is crdify enough by itself?
 
@@ -480,7 +545,7 @@ When the next Renovate PR bumps External Secrets (or cert-manager, Gatekeeper, I
 - [Server-side apply (concepts)](https://kubernetes.io/docs/reference/using-api/server-side-apply/)
 - [`kubectl apply --server-side`](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_apply/#server-side)
 - [CustomResourceDefinitions](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/) (serving versions, `storedVersions`, conversion)
-- [Helm chart best practices — CRDs](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
+- [Helm chart best practices — CRDs](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/) (install-once, never upgraded or rolled back, never deleted)
 - [crdify](https://github.com/kubernetes-sigs/crdify) (`sigs.k8s.io/crdify`)
 - [Pluto](https://github.com/FairwindsOps/pluto) (deprecated / removed apiVersions)
 - [kubeconform](https://github.com/yannh/kubeconform) (manifest validation against schemas)
