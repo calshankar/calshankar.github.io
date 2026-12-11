@@ -752,16 +752,15 @@ flowchart LR
     style v2 fill:#22543d,stroke:#38a169,color:#c6f6d5
 ```
 
-**cgroup v1** uses many separate hierarchies, one per controller. **cgroup v2** uses a single unified hierarchy with one consistent interface. They are not compatible. Your applications read different files, see different values, and behave differently depending on which version the node runs.
+**cgroup v1** uses many separate hierarchies. **cgroup v2** uses a single unified hierarchy with one consistent interface. They are not compatible. Your applications read different files, see different values, and behave differently depending on which version the node runs.
 
-### The Kubernetes Deprecation Timeline
+### Cgroup Deprecation Timeline
 
 | Kubernetes Version | Date | cgroup Change |
 |-------------------|------|---------------|
-| v1.25 | Aug 2022 | cgroup v2 support graduates to GA |
-| v1.31 | Aug 2024 | cgroup v1 support moves into maintenance mode |
+| v1.31 | Aug 2024 | cgroup v1 in maintenance mode |
 | v1.35 | Dec 2025 | `failCgroupV1` defaults to `true`. Kubelet will not start on v1 nodes |
-| v1.38+ | 2027 (earliest) | Earliest release where v1 code removal can begin (KEP-5573) |
+| v1.38+ | 2027 | v1 code removal targeted release (KEP-5573) |
 
 The kubelet failure surfaces at the worst possible moment: mid-upgrade, after the control plane is already on the new version. That is why the migration must happen before you upgrade past 1.34.
 
@@ -785,19 +784,6 @@ flowchart TD
     style Systemd fill:#553c9a,stroke:#805ad5,color:#e9d8fd
     style Kernel fill:#22543d,stroke:#38a169,color:#c6f6d5
 ```
-
-If step 4 uses `cgroupfs` while systemd also manages the tree, you get two managers fighting over one hierarchy. That is the root cause of many "pods randomly restart" incidents.
-
-### v1 vs v2 Interface Files
-
-| Purpose | cgroup v1 Path | cgroup v2 File |
-|---------|---------------|----------------|
-| Memory hard limit | `memory/memory.limit_in_bytes` | `memory.max` |
-| Memory soft throttle | (none) | `memory.high` |
-| CPU proportional share | `cpu/cpu.shares` | `cpu.weight` |
-| CPU quota | `cpu/cpu.cfs_quota_us` | `cpu.max` |
-| Pressure metrics | not available | `cpu.pressure`, `memory.pressure`, `io.pressure` |
-| Group OOM kill | not available | `memory.oom.group` |
 
 ### What cgroup v2 Gives You that v1 Cannot
 
@@ -834,7 +820,7 @@ done | sort -k2
 kubectl get pods -o name | { grep node-debugger || true; } | xargs -r kubectl delete
 ```
 
-`cgroup2fs` means v2 (good). `tmpfs` means v1 (needs migration). If the probe fails on a node, that is usually a DaemonSet scheduling the debugger off the node, not a cgroup problem, so run it again before you chase it.
+`cgroup2fs` unified cgroup V2 hierarcgy. `tmpfs` means v1 (needs migration). If the probe fails on a node, that is usually a DaemonSet scheduling the debugger off the node, not a cgroup problem, so run it again before you chase it.
 
 #### 2. Check Application Runtime Versions
 
@@ -864,7 +850,6 @@ Run this inside your container images to confirm they see their limits:
 
 ```python
 #!/usr/bin/env python3
-"""cgcheck.py - report cgroup version and effective limits from inside a container."""
 from pathlib import Path
 
 root = Path("/sys/fs/cgroup")
