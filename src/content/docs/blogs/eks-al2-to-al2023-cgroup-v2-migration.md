@@ -23,7 +23,7 @@ Three dates define the urgency of this migration:
 | **26 Nov 2025** | EKS stopped publishing AL2 and AL2-accelerated AMIs for all versions |
 | **30 Jun 2026** | Amazon Linux 2 operating system reached end of support |
 | **23 Mar 2027** | EKS 1.32 extended support ends; control planes are auto-upgraded |
-| **Kubernetes 1.35 (Dec 2025)** | `failCgroupV1` defaults to `true`; kubelet refuses to start on cgroup v1 nodes |
+| **Kubernetes 1.35 (upstream Dec 2025; EKS 27 Jan 2026)** | `failCgroupV1` defaults to `true`; kubelet refuses to start on cgroup v1 nodes |
 
 Paying for EKS extended support ($0.60 per cluster-hour, versus $0.10 in standard support) does not help. Extended support covers the Kubernetes version, not the underlying AL2 operating system. You are paying more for nodes that receive no kernel patches, no security fixes, and no AMI updates.
 
@@ -139,7 +139,7 @@ Confirm that your NVIDIA device plugin or GPU Operator version supports the AL20
 
 #### AWS Neuron (Inferentia and Trainium)
 
-Starting from Neuron release 2.20, the Neuron Runtime (`aws-neuronx-runtime-lib`) no longer supports Amazon Linux 2. The Neuron Driver (`aws-neuronx-dkms`) was the last package supporting AL2, and that support ended with Neuron release 2.33.0. This means you cannot run Neuron-powered applications natively on an AL2-based AMI at all.
+Starting from Neuron release 2.20, the Neuron Runtime (`aws-neuronx-runtime-lib`) no longer supports Amazon Linux 2. The Neuron Driver (`aws-neuronx-dkms`) is the only Neuron package that still supports AL2, so the driver can be installed on an AL2 AMI and Neuron workloads can run in a container image based on a supported distribution such as AL2023 or Ubuntu. Native Neuron workloads on AL2 are not possible. Because the driver is the sole lifeline, treat every Neuron SDK release as a potential break for AL2 nodes and check its release notes before you let a pipeline bump it.
 
 The EKS-optimized AL2023 Neuron AMIs support:
 
@@ -482,7 +482,7 @@ sequenceDiagram
 
     Admin->>EC2NodeClass: Update amiSelectorTerms to the AL2023 alias
     Karpenter->>EC2NodeClass: Recompute ec2nodeclass-hash
-    Karpenter->>OldNode: Set Drifted condition on NodeClaim (reason: AMIDrift)
+    Karpenter->>OldNode: Set Drifted condition (reason: NodeClassDrift)
     Karpenter->>Karpenter: Check NodePool disruption budget
     Karpenter->>Karpenter: Simulate scheduling for replacement
     Karpenter->>NewNode: Pre-spin replacement node
@@ -492,6 +492,8 @@ sequenceDiagram
     Karpenter->>OldNode: Terminate instance
     Karpenter->>Karpenter: Continue with next drifted node
 ```
+
+Two drift reasons cover the AMI cases, and which one you get depends on what changed. `areStaticFieldsDrifted` runs first and compares the `karpenter.k8s.aws/ec2nodeclass-hash` annotation on the NodeClaim against the current NodeClass hash, so any edit to the spec, including your `amiSelectorTerms` change above, reports `NodeClassDrift`. `isAMIDrifted` runs after it and compares the instance's launched `Status.ImageID` against `EC2NodeClass.Status.AMIs`, the list Karpenter re-resolves from your terms, which reports `AMIDrift`. The practical difference is that `AMIDrift` fires when you changed nothing, because an alias is a dynamic selector term that now points at a different image. Both land on the same `Drifted` condition, so your budgets and wave plan hold either way. One caveat on the hash: it is only compared when `ec2nodeclass-hash-version` matches on both objects, so a Karpenter upgrade that bumps the algorithm version rehashes NodeClaims instead of drifting your fleet.
 
 The critical point, and the one with a sting in it: Karpenter normally respects PodDisruptionBudgets through the Eviction API. A pod behind a blocking PDB (`maxUnavailable: 0`) keeps its node out of the disruption list, and Karpenter moves to another node and retries later.
 
@@ -548,7 +550,7 @@ For production, pin the alias instead of using `@latest`, and understand what pi
 
 `al2023@latest` is the default in most example setups, and it means every AMI AWS ships reaches production ungated. A pinned alias gives you a change control point, which is the whole reason the ConfigMap in the next section exists.
 
-The catch is that a pinned alias is not permanent protection. An alias resolves against the cluster's Kubernetes minor version, and Karpenter records both the alias and the resolved image ID in `karpenter.k8s.aws/ec2nodeclass-hash`, so moving from 1.32 to 1.33 resolves `al2023@v20261001` to a different image and drifts the fleet on its own schedule. That is unavoidable, and it is also fine: you could not run 1.33 on AL2 anyway. What it means in practice is that the disruption budgets above must be in Git before the control plane upgrade, not written during it.
+The catch is that a pinned alias is not permanent protection. An alias is a dynamic selector term, and Karpenter resolves it against your control plane's Kubernetes minor version into `EC2NodeClass.Status.AMIs`. Since AMI drift compares each node's launched image ID against that resolved list, moving from 1.32 to 1.33 resolves `al2023@v20261001` to the image built for 1.33 and the old nodes report `AMIDrift` with no edit from you. That is unavoidable, and it is also fine: you could not run 1.33 on AL2 anyway. What it means in practice is that the disruption budgets above must be in Git before the control plane upgrade, not written during it.
 
 ## Kyverno AMI Enforcement for Karpenter
 
@@ -570,7 +572,6 @@ metadata:
       using custom label or a centralized ConfigMap.
       When the ConfigMap is updated, it propagates changes to all EC2NodeClass resources.
 spec:
-  mutateExistingOnPolicyUpdate: true
   rules:
     # Rule 1: Escape hatch - teams can pin a specific AL2023 release
     # by adding the Al2023Version label to their EC2NodeClass
@@ -587,6 +588,7 @@ spec:
             value: ""
       skipBackgroundRequests: true
       mutate:
+        mutateExistingOnPolicyUpdate: true
         targets:
           - apiVersion: karpenter.k8s.aws/v1
             kind: EC2NodeClass
@@ -619,6 +621,7 @@ spec:
             name: karpenter-ami-config
             namespace: karpenter-platform-ns
       mutate:
+        mutateExistingOnPolicyUpdate: true
         targets:
           - apiVersion: karpenter.k8s.aws/v1
             kind: EC2NodeClass
@@ -646,6 +649,7 @@ spec:
               namespaces:
                 - karpenter-platform-ns
       mutate:
+        mutateExistingOnPolicyUpdate: true
         targets:
           - apiVersion: karpenter.k8s.aws/v1
             kind: EC2NodeClass
@@ -714,7 +718,7 @@ spec:
 
 ## cgroup v2: The Other Half of the Migration
 
-The AMI swap is only half the story. AL2023 runs cgroup v2, and Kubernetes 1.35 now refuses to start the kubelet on cgroup v1 nodes. If you migrate nodes before understanding cgroup v2, your workloads will break in ways that look unrelated.
+The AMI swap is only half the story. AL2023 runs cgroup v2, and Kubernetes 1.35 (upstream since December 2025, on EKS from 27 January 2026) refuses to start the kubelet on cgroup v1 nodes. If you migrate nodes before understanding cgroup v2, your workloads will break in ways that look unrelated.
 
 ### Why cgroup v2 Migration Is Important
 
@@ -1036,7 +1040,7 @@ Choose AL2023 if you need familiar Linux tooling, custom packages, or host-level
 
 ### How does Karpenter handle the AL2 to AL2023 migration?
 
-When you update the `EC2NodeClass` to use AL2023, Karpenter's drift detection marks existing AL2 nodes as drifted, with `AMIDrift` as the reason. It then pre-spins a replacement, taints the old node `karpenter.sh/disrupted:NoSchedule`, drains it through the Eviction API, and terminates it, all inside the disruption budgets you configured. The exception worth knowing: if the NodePool sets `terminationGracePeriod`, drift proceeds even against blocking PDBs and `karpenter.sh/do-not-disrupt`.
+When you update the `EC2NodeClass` to use AL2023, Karpenter's drift detection marks existing AL2 nodes as drifted, with `NodeClassDrift` as the reason since you changed the spec. It then pre-spins a replacement, taints the old node `karpenter.sh/disrupted:NoSchedule`, drains it through the Eviction API, and terminates it, all inside the disruption budgets you configured. The exception worth knowing: if the NodePool sets `terminationGracePeriod`, drift proceeds even against blocking PDBs and `karpenter.sh/do-not-disrupt`.
 
 ## Key Takeaways
 
