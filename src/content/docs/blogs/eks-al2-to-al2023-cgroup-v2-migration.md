@@ -1,5 +1,5 @@
 ---
-title: "AL2 Nodes Are Out of AMIs: The EKS 1.32 Migration and cgroup v2 Checklist"
+title: "EKS Node AMIs Migration from AL2 to AL2023: The cgroupV2, node consolidation Upgrade Wall that Blocks Your Kubernetes Upgrades"
 description: "A blue/green playbook for migrating EKS nodes from AL2 to AL2023: nodeadm, Pod Identity, Kyverno AMI enforcement, Karpenter drift, GPU and Neuron pools, and the cgroup v2 checks to run before 1.32 extended support ends."
 sidebar:
   order: 7
