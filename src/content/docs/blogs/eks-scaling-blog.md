@@ -756,6 +756,14 @@ The container image pull behavior is controlled by the Kubelet configuration fla
 
 Implement **SOCI Fast Pull**: To avoid severe bottlenecks when pulling massive container images (5GB+), use Seekable OCI (SOCI) alongside high-provisioned EBS volumes to enable parallel unpacking and concurrent layer downloads.
 
+**How do I deliver container images, files, and OCI artifacts to thousands of nodes without melting my registry?**
+
+Use [Dragonfly](https://d7y.io/docs/next/), a CNCF-graduated (October 2025) P2P distribution system built for exactly this: large-scale delivery of files, container images, OCI artifacts, AI/ML models, caches, logs, and dependencies. During a massive scale-out event, every new node pulling the same image from Registries creates a thundering herd against the registry. Dragonfly removes the fan-out problem. Each node runs a Peer daemon, and the first request triggers a Seed Peer to download the content from the origin exactly once. The Scheduler then splits the content into pieces and coordinates peer-to-peer transfers, so the remaining nodes download from each other using idle cluster bandwidth instead of hammering the registry.
+
+Integration is non-intrusive: the Peer exposes an HTTP/HTTPS proxy or gRPC endpoint, so containerd, Docker, and CRI-O work unchanged, and the same mesh accelerates non-image traffic like ML model weights and package downloads.
+
+The trade-off is operational: you now run and scale the Manager, Scheduler, and Seed Peer components yourself. Dragonfly also complements SOCI rather than replacing it. SOCI accelerates a single node's pull and unpack of a large image, while Dragonfly eliminates the origin-side bottleneck when thousands of nodes pull concurrently.
+
 **What Kubernetes(EKS) version would be ideal to start deploying for high scale containerized workloads?**
 
 You must use at least Kubernetes **version 1.33** (specifically version 1.33.3 or higher). This version introduces the streaming list response feature to prevent API memory collapse, fixes paginated read fallbacks to ensure cluster stability, and features Consistent Reads from Cache (introduced in v1.31) to reduce server CPU usage by 30%.
@@ -767,3 +775,4 @@ You must use at least Kubernetes **version 1.33** (specifically version 1.33.3 o
 - [Constraints for Cluster @ Scale by GKE](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/planning-large-clusters#limits-best-practices-large-scale-clusters) very good Read!
 - [EKS ultra scale clusters](https://aws.amazon.com/blogs/containers/under-the-hood-amazon-eks-ultra-scale-clusters/)
 - [Seekable OCI](https://aws.amazon.com/blogs/containers/introducing-seekable-oci-parallel-pull-mode-for-amazon-eks/)
+- [Dragonfly](https://d7y.io/docs/next/) - P2P-based large-scale delivery of files, container images, and OCI artifacts
